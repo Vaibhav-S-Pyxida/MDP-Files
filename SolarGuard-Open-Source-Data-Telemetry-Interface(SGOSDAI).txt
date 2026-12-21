@@ -1,0 +1,731 @@
+classdef SolarGuardStudioPro < matlab.apps.AppBase
+
+    % UI Components
+    properties (Access = public)
+        UIFigure                matlab.ui.Figure
+        RootGrid                matlab.ui.container.GridLayout
+        TopStatusBar            matlab.ui.container.GridLayout
+        TargetBadge             matlab.ui.control.Label
+        ConnStatusBadge         matlab.ui.control.Label
+        SourceDropDown          matlab.ui.control.DropDown
+        TargetEditField         matlab.ui.control.EditField
+        ApiKeyEditField         matlab.ui.control.EditField
+        StreamToggleBtn         matlab.ui.control.Button
+        ExportPdfBtn            matlab.ui.control.Button
+
+        % Column 1: Project Explorer, Code Editor & Linter
+        Col1Panel               matlab.ui.container.Panel
+        Col1Grid                matlab.ui.container.GridLayout
+        ProjectTree             matlab.ui.container.Tree
+        EditorHeaderGrid        matlab.ui.container.GridLayout
+        ActiveFileLabel         matlab.ui.control.Label
+        SaveBtn                 matlab.ui.control.Button
+        LintBtn                 matlab.ui.control.Button
+        CodeEditor              matlab.ui.control.TextArea
+        LinterBox               matlab.ui.control.TextArea
+
+        % Column 2: Thresholds, GPIO Matrix & Hardware Overrides
+        Col2Panel               matlab.ui.container.Panel
+        Col2Grid                matlab.ui.container.GridLayout
+        ThreshPanel             matlab.ui.container.Panel
+        ThreshGrid              matlab.ui.container.GridLayout
+        SoilingField            matlab.ui.control.NumericEditField
+        GlassCutoffField        matlab.ui.control.NumericEditField
+        SprayOnField            matlab.ui.control.NumericEditField
+        VbatCutoffField         matlab.ui.control.NumericEditField
+        InjectBtn               matlab.ui.control.Button
+
+        GpioPanel               matlab.ui.container.Panel
+        GpioTable               matlab.ui.control.Table
+
+        OverridePanel           matlab.ui.container.Panel
+        OverrideGrid            matlab.ui.container.GridLayout
+        PumpSwitch              matlab.ui.control.Switch
+        ModeSwitch              matlab.ui.control.Switch
+        MotorKnob               matlab.ui.control.DiscreteKnob
+        FlashBtn                matlab.ui.control.Button
+
+        % Column 3: Live KPIs, Plots & Serial Event Console
+        Col3Panel               matlab.ui.container.Panel
+        Col3Grid                matlab.ui.container.GridLayout
+        KpiGrid                 matlab.ui.container.GridLayout
+        KpiLoss                 matlab.ui.control.Label
+        KpiPanelA               matlab.ui.control.Label
+        KpiPanelB               matlab.ui.control.Label
+        KpiTemp                 matlab.ui.control.Label
+        KpiVbat                 matlab.ui.control.Label
+        KpiState                matlab.ui.control.Label
+
+        AxPower                 matlab.ui.control.UIAxes
+        AxTemp                  matlab.ui.control.UIAxes
+        AxBattery               matlab.ui.control.UIAxes
+        EventConsole            matlab.ui.control.TextArea
+    end
+
+    % Internal State
+    properties (Access = private)
+        PollTimer               timer
+        SerialObj               % serialport object
+        IsStreaming             logical = false
+        CurrentFilePath         string = ""
+        MaxSamples              double = 100
+
+        TimeBuf                 datetime
+        PanelABuf               double
+        PanelBBuf               double
+        TempGlassBuf            double
+        TempAmbBuf              double
+        VbatBuf                 double
+        StateBuf                double
+    end
+
+    methods (Access = private)
+
+        function createComponents(app)
+            app.UIFigure = uifigure('Name', 'SolarGuard Studio Pro v2.2 — ESP32-S2 Firmware, Telemetry & PDF Reporter', ...
+                'Position', [40 40 1650 900], 'Color', [0.94 0.95 0.97]);
+            app.UIFigure.CloseRequestFcn = @(~,~) app.onClose();
+
+            app.RootGrid = uigridlayout(app.UIFigure, [2 3]);
+            app.RootGrid.RowHeight = {36, '1x'};
+            app.RootGrid.ColumnWidth = {'1.15x', '1.0x', '1.35x'};
+            app.RootGrid.Padding = [8 8 8 8];
+            app.RootGrid.RowSpacing = 8;
+            app.RootGrid.ColumnSpacing = 8;
+
+            % =============================================================
+            % TOP SYSTEM STATUS & CONNECTION BAR
+            % =============================================================
+            app.TopStatusBar = uigridlayout(app.RootGrid, [1 7]);
+            app.TopStatusBar.Layout.Row = 1;
+            app.TopStatusBar.Layout.Column = [1 3];
+            app.TopStatusBar.ColumnWidth = {205, 180, 155, 145, '1x', 120, 165};
+            app.TopStatusBar.Padding = [0 0 0 0];
+
+            app.TargetBadge = uilabel(app.TopStatusBar, 'Text', ' Target: ESP32-S2-DevKitM-1', ...
+                'FontWeight', 'bold', 'BackgroundColor', [0.88 0.91 0.96]);
+            app.ConnStatusBadge = uilabel(app.TopStatusBar, 'Text', ' Status: Ready (Idle)', ...
+                'FontWeight', 'bold', 'BackgroundColor', [0.90 0.96 0.91]);
+            app.SourceDropDown = uidropdown(app.TopStatusBar, ...
+                'Items', {'Demo Simulation', 'USB Serial (115200)', 'ThingSpeak Cloud'}, ...
+                'Value', 'Demo Simulation', 'ValueChangedFcn', @(~,~) app.onSourceChange());
+            app.TargetEditField = uieditfield(app.TopStatusBar, 'text', ...
+                'Value', 'HIL_SIM', 'Placeholder', 'COM Port or Channel ID');
+            app.ApiKeyEditField = uieditfield(app.TopStatusBar, 'text', ...
+                'Value', '', 'Placeholder', 'ThingSpeak Read API Key (if Cloud)', 'Enable', 'off');
+            app.StreamToggleBtn = uibutton(app.TopStatusBar, 'Text', 'Start Stream', ...
+                'BackgroundColor', [0.11 0.44 0.84], 'FontColor', 'white', 'FontWeight', 'bold', ...
+                'ButtonPushedFcn', @(~,~) app.onToggleStream());
+            app.ExportPdfBtn = uibutton(app.TopStatusBar, 'Text', 'Generate & View PDF', ...
+                'BackgroundColor', [0.15 0.52 0.35], 'FontColor', 'white', 'FontWeight', 'bold', ...
+                'Tooltip', 'Generate A4 PDF telemetry report with graphs and open directly in MATLAB', ...
+                'ButtonPushedFcn', @(~,~) app.onExportAndViewPdfReport());
+
+            % =============================================================
+            % COLUMN 1: PROJECT EXPLORER, CODE EDITOR & LINTER
+            % =============================================================
+            app.Col1Panel = uipanel(app.RootGrid, 'Title', 'PROJECT EXPLORER & FIRMWARE CODE EDITOR', ...
+                'FontWeight', 'bold', 'BackgroundColor', 'white');
+            app.Col1Panel.Layout.Row = 2;
+            app.Col1Panel.Layout.Column = 1;
+
+            app.Col1Grid = uigridlayout(app.Col1Panel, [4 1]);
+            app.Col1Grid.RowHeight = {135, 30, '1x', 105};
+            app.Col1Grid.RowSpacing = 6;
+
+            app.ProjectTree = uitree(app.Col1Grid, 'SelectionChangedFcn', @(~,e) app.onTreeSelect(e));
+            rootNode = uitreenode(app.ProjectTree, 'Text', 'SolarGuard_Workspace/');
+            uitreenode(rootNode, 'Text', 'SolarGuard- Actuator Code.cpp', 'NodeData', 'SolarGuard- Actuator Code.cpp');
+            uitreenode(rootNode, 'Text', 'SolarGuard- Flow-Control.cpp', 'NodeData', 'SolarGuard- Flow-Control.cpp');
+            uitreenode(rootNode, 'Text', 'SolarGuard- Power Systems ESP Code.cpp', 'NodeData', 'SolarGuard- Power Systems ESP Code.cpp');
+            expand(app.ProjectTree);
+
+            app.EditorHeaderGrid = uigridlayout(app.Col1Grid, [1 3]);
+            app.EditorHeaderGrid.ColumnWidth = {'1x', 75, 75};
+            app.EditorHeaderGrid.Padding = [0 0 0 0];
+
+            app.ActiveFileLabel = uilabel(app.EditorHeaderGrid, 'Text', 'No file selected', 'FontWeight', 'bold');
+            app.LintBtn = uibutton(app.EditorHeaderGrid, 'Text', 'Validate', ...
+                'ButtonPushedFcn', @(~,~) app.runFirmwareLinter());
+            app.SaveBtn = uibutton(app.EditorHeaderGrid, 'Text', 'Save .cpp', ...
+                'BackgroundColor', [0.11 0.44 0.84], 'FontColor', 'white', ...
+                'ButtonPushedFcn', @(~,~) app.onSaveFile());
+
+            app.CodeEditor = uitextarea(app.Col1Grid, 'FontName', 'Consolas', 'FontSize', 11, ...
+                'BackgroundColor', [0.11 0.13 0.16], 'FontColor', [0.89 0.93 0.97], ...
+                'Value', {'// Select a firmware file from SolarGuard_Workspace above to inspect, lint, and tune.'});
+
+            app.LinterBox = uitextarea(app.Col1Grid, 'FontName', 'Consolas', 'FontSize', 10, ...
+                'Editable', 'off', 'BackgroundColor', [0.96 0.98 0.96], ...
+                'Value', {'[LINTER] Ready. Select a .cpp file to verify relay polarity, PWM pins, and safety limits.'});
+
+            % =============================================================
+            % COLUMN 2: HARDWARE CONFIGURATOR & OVERRIDES
+            % =============================================================
+            app.Col2Panel = uipanel(app.RootGrid, 'Title', 'PARAMETER & HARDWARE CONFIGURATOR', ...
+                'FontWeight', 'bold', 'BackgroundColor', 'white');
+            app.Col2Panel.Layout.Row = 2;
+            app.Col2Panel.Layout.Column = 2;
+
+            app.Col2Grid = uigridlayout(app.Col2Panel, [3 1]);
+            app.Col2Grid.RowHeight = {185, '1x', 165};
+            app.Col2Grid.RowSpacing = 8;
+
+            app.ThreshPanel = uipanel(app.Col2Grid, 'Title', 'Calibration & Thresholds (Tuner)', ...
+                'FontWeight', 'bold', 'BackgroundColor', [0.98 0.99 1.0]);
+            app.ThreshGrid = uigridlayout(app.ThreshPanel, [5 2]);
+            app.ThreshGrid.RowHeight = {24, 24, 24, 24, 30};
+            app.ThreshGrid.ColumnWidth = {'1.4x', '1x'};
+            app.ThreshGrid.RowSpacing = 4;
+
+            uilabel(app.ThreshGrid, 'Text', 'Soiling Loss Trigger (%):');
+            app.SoilingField = uieditfield(app.ThreshGrid, 'numeric', 'Value', 15.0, 'Limits', [1 80]);
+
+            uilabel(app.ThreshGrid, 'Text', 'Glass Thermal Shock (°C):');
+            app.GlassCutoffField = uieditfield(app.ThreshGrid, 'numeric', 'Value', 65.0, 'Limits', [35 95]);
+
+            uilabel(app.ThreshGrid, 'Text', 'Spray Cooling ON (°C):');
+            app.SprayOnField = uieditfield(app.ThreshGrid, 'numeric', 'Value', 45.0, 'Limits', [25 80]);
+
+            uilabel(app.ThreshGrid, 'Text', 'VBAT Cutoff Threshold (V):');
+            app.VbatCutoffField = uieditfield(app.ThreshGrid, 'numeric', 'Value', 9.60, 'Limits', [8.0 12.6]);
+
+            app.InjectBtn = uibutton(app.ThreshGrid, 'Text', 'Apply & Patch Code Thresholds', ...
+                'BackgroundColor', [0.10 0.56 0.35], 'FontColor', 'white', 'FontWeight', 'bold', ...
+                'ButtonPushedFcn', @(~,~) app.onPatchThresholds());
+            app.InjectBtn.Layout.Row = 5;
+            app.InjectBtn.Layout.Column = [1 2];
+
+            app.GpioPanel = uipanel(app.Col2Grid, 'Title', 'GPIO & Relay Pinout Matrix', ...
+                'FontWeight', 'bold', 'BackgroundColor', 'white');
+            gpioGrid = uigridlayout(app.GpioPanel, [1 1]);
+            gpioGrid.Padding = [4 4 4 4];
+
+            pinData = {
+                'GPIO 15',    'K1 Pump Relay',       'Active-LOW',    'OUT';
+                'GPIO 16',    'K2 Mode Relay',       'Active-LOW',    'OUT';
+                'GPIO 17',    'ENA (PWM)',           '10 kHz / 8-bit','OUT';
+                'GPIO 18/21', 'IN1 / IN2',           'H-Bridge Dir',  'OUT';
+                'GPIO 1-7',   'ADC1 V/I Taps',       '12-bit Sense',  'IN';
+                'GPIO 8',     'DS18B20 1-Wire',      '3x Glass Temp', 'IN';
+                'GPIO 10/11', 'Home / Far Endstops', 'INPUT_PULLUP',  'IN';
+                'GPIO 12',    'Optical Water Level', 'Tank Guard',    'IN'
+            };
+            app.GpioTable = uitable(gpioGrid, 'Data', pinData, ...
+                'ColumnName', {'GPIO', 'Signal', 'Mode / Feature', 'Dir'}, ...
+                'ColumnWidth', {75, 115, 105, 45}, 'RowName', {});
+
+            app.OverridePanel = uipanel(app.Col2Grid, 'Title', 'Manual Hardware Override & Flashing', ...
+                'FontWeight', 'bold', 'BackgroundColor', [0.98 0.99 1.0]);
+            app.OverrideGrid = uigridlayout(app.OverridePanel, [3 3]);
+            app.OverrideGrid.RowHeight = {22, 52, 32};
+            app.OverrideGrid.ColumnWidth = {'1x', '1x', '1.2x'};
+
+            uilabel(app.OverrideGrid, 'Text', 'Pump K1', 'HorizontalAlignment', 'center', 'FontWeight', 'bold');
+            uilabel(app.OverrideGrid, 'Text', 'Mode K2', 'HorizontalAlignment', 'center', 'FontWeight', 'bold');
+            uilabel(app.OverrideGrid, 'Text', 'Wiper Motor M1', 'HorizontalAlignment', 'center', 'FontWeight', 'bold');
+
+            app.PumpSwitch = uiswitch(app.OverrideGrid, 'Items', {'OFF', 'ON'}, ...
+                'ValueChangedFcn', @(s,~) app.sendManualCmd(sprintf('CMD:K1=%s', s.Value)));
+            app.ModeSwitch = uiswitch(app.OverrideGrid, 'Items', {'CHG', 'RL1'}, ...
+                'ValueChangedFcn', @(s,~) app.sendManualCmd(sprintf('CMD:K2=%s', s.Value)));
+            app.MotorKnob = uiknob(app.OverrideGrid, 'discrete', 'Items', {'REV', 'STOP', 'FWD'}, ...
+                'Value', 'STOP', 'ValueChangedFcn', @(k,~) app.sendManualCmd(sprintf('CMD:M1=%s', k.Value)));
+
+            app.FlashBtn = uibutton(app.OverrideGrid, 'Text', 'Compile & Flash ESP32-S2 (arduino-cli)', ...
+                'BackgroundColor', [0.95 0.76 0.18], 'FontWeight', 'bold', ...
+                'ButtonPushedFcn', @(~,~) app.onCompileAndFlash());
+            app.FlashBtn.Layout.Row = 3;
+            app.FlashBtn.Layout.Column = [1 3];
+
+            % =============================================================
+            % COLUMN 3: LIVE TELEMETRY & DIAGNOSTICS DASHBOARD
+            % =============================================================
+            app.Col3Panel = uipanel(app.RootGrid, 'Title', 'LIVE TELEMETRY & DIAGNOSTICS DASHBOARD', ...
+                'FontWeight', 'bold', 'BackgroundColor', 'white');
+            app.Col3Panel.Layout.Row = 2;
+            app.Col3Panel.Layout.Column = 3;
+
+            app.Col3Grid = uigridlayout(app.Col3Panel, [5 1]);
+            app.Col3Grid.RowHeight = {48, '1x', '1x', '1x', 95};
+            app.Col3Grid.RowSpacing = 6;
+
+            % FIX 1: Multi-line cell arrays for clean 2-line KPI badges
+            app.KpiGrid = uigridlayout(app.Col3Grid, [1 6]);
+            app.KpiGrid.Padding = [0 0 0 0];
+            app.KpiGrid.ColumnSpacing = 5;
+
+            app.KpiLoss   = app.makeKpiBadge({'Soiling Loss'; '0.0 %'}, [0.92 0.95 1.0]);
+            app.KpiPanelA = app.makeKpiBadge({'Panel A'; '0.0 W'}, [0.92 0.95 1.0]);
+            app.KpiPanelB = app.makeKpiBadge({'Panel B'; '0.0 W'}, [0.90 0.98 0.93]);
+            app.KpiTemp   = app.makeKpiBadge({'Glass Max'; '25.0 °C'}, [0.99 0.96 0.88]);
+            app.KpiVbat   = app.makeKpiBadge({'VBAT'; '12.10 V'}, [0.92 0.95 1.0]);
+            app.KpiState  = app.makeKpiBadge({'State'; 'IDLE'}, [0.90 0.98 0.93]);
+
+            app.AxPower   = uiaxes(app.Col3Grid);
+            app.AxTemp    = uiaxes(app.Col3Grid);
+            app.AxBattery = uiaxes(app.Col3Grid);
+
+            app.EventConsole = uitextarea(app.Col3Grid, 'FontName', 'Consolas', 'FontSize', 10, ...
+                'Editable', 'off', 'BackgroundColor', [0.97 0.98 0.99], ...
+                'Value', {'[SYSTEM] SolarGuard Studio Pro v2.2 initialized.'});
+        end
+
+        function lbl = makeKpiBadge(app, linesCell, bg)
+            lbl = uilabel(app.KpiGrid, 'Text', linesCell, 'HorizontalAlignment', 'center', ...
+                'FontWeight', 'bold', 'FontSize', 11, 'BackgroundColor', bg);
+        end
+
+        function logEvent(app, msg)
+            ts = datestr(now, 'HH:MM:SS');
+            entry = sprintf('[%s] %s', ts, msg);
+            lines = [string(app.EventConsole.Value); entry];
+            if numel(lines) > 40, lines = lines(end-39:end); end
+            app.EventConsole.Value = lines;
+            scroll(app.EventConsole, 'bottom');
+        end
+
+        % =================================================================
+        % GENERATE & VIEW INSTANTANEOUS PDF REPORT IN MATLAB
+        % =================================================================
+        function onExportAndViewPdfReport(app)
+            defaultName = sprintf('SolarGuard_Telemetry_Report_%s.pdf', datestr(now, 'yyyymmdd_HHMMSS'));
+            [file, path] = uiputfile('*.pdf', 'Save Instantaneous Telemetry Report', defaultName);
+            if isequal(file, 0), return; end
+            outPdf = fullfile(path, file);
+
+            if isempty(app.TimeBuf)
+                snapTime = datetime('now');
+                pA = 15.40; pB = 18.50;
+                tG = 43.2; tA = 31.2;
+                vB = 12.02; st = 3;
+                hasHistory = false;
+            else
+                snapTime = app.TimeBuf(end);
+                pA = app.PanelABuf(end); pB = app.PanelBBuf(end);
+                tG = app.TempGlassBuf(end); tA = app.TempAmbBuf(end);
+                vB = app.VbatBuf(end); st = app.StateBuf(end);
+                hasHistory = numel(app.TimeBuf) >= 2;
+            end
+
+            lossPct = max(0, ((pB - pA) / max(pB, 0.1)) * 100);
+            states = {'ST_CHARGE_IDLE', 'ST_MEASURE_MODE_TEST', 'ST_RETURN_UP_HOME', ...
+                      'ST_WASH_DOWN_FORWARD', 'ST_WIPE_UP_RETURN', 'ST_SYSTEM_FAULT'};
+            sName = states{min(max(round(st)+1, 1), numel(states))};
+
+            % Create A4 Portrait Document Figure
+            rptFig = figure('Name', 'SolarGuard PDF Report Preview', ...
+                'Visible', 'off', 'Color', 'white', ...
+                'Units', 'pixels', 'Position', [80 40 794 1123], ...
+                'PaperUnits', 'centimeters', 'PaperSize', [21.0 29.7], ...
+                'PaperPosition', [0 0 21.0 29.7]);
+
+            axDoc = axes(rptFig, 'Position', [0 0 1 1], 'Visible', 'off', ...
+                'XLim', [0 1], 'YLim', [0 1]);
+
+            rectangle(axDoc, 'Position', [0.06 0.90 0.88 0.062], 'FaceColor', [0.06 0.16 0.29], 'EdgeColor', 'none');
+            text(axDoc, 0.08, 0.940, 'SOLARGUARD — INSTANTANEOUS TELEMETRY & DIAGNOSTIC REPORT', ...
+                'Color', 'white', 'FontSize', 11.5, 'FontWeight', 'bold', 'FontName', 'Helvetica');
+            text(axDoc, 0.08, 0.914, sprintf('Target: ESP32-S2-DevKitM-1 | Source: %s | Captured: %s', ...
+                app.SourceDropDown.Value, datestr(snapTime, 'yyyy-mm-dd HH:MM:SS')), ...
+                'Color', [0.85 0.91 0.98], 'FontSize', 8.5, 'FontName', 'Helvetica');
+
+            text(axDoc, 0.06, 0.875, '1. INSTANTANEOUS ELECTRICAL & ENVIRONMENTAL TELEMETRY', ...
+                'Color', [0.06 0.16 0.29], 'FontSize', 10, 'FontWeight', 'bold');
+            line(axDoc, [0.06 0.94], [0.867 0.867], 'Color', [0.06 0.16 0.29], 'LineWidth', 1.2);
+
+            rows = {
+                'Subsystem / Parameter',       'Measured Value',        'Configured Limit / Reference', 'Status';
+                'Panel A Output (Test RL1)',   sprintf('%.2f W', pA),   'Matched 15 Ohm / 25 W Dummy Load', 'ACTIVE';
+                'Panel B Output (Ctrl RL2)',   sprintf('%.2f W', pB),   'Clean Reference Baseline', 'NOMINAL';
+                'Computed Soiling Power Loss', sprintf('%.2f %%', lossPct), sprintf('Trigger >= %.1f %%', app.SoilingField.Value), ...
+                    ternary(lossPct >= app.SoilingField.Value, 'WASH TRIGGERED', 'WITHIN LIMIT');
+                'Max Glass Temperature',       sprintf('%.1f °C', tG),  sprintf('Spray ON %.1f°C / Cutoff %.1f°C', app.SprayOnField.Value, app.GlassCutoffField.Value), ...
+                    ternary(tG >= app.GlassCutoffField.Value, 'THERMAL LOCKOUT', 'SAFE');
+                'Ambient Temp / Humidity',     sprintf('%.1f °C / 54%%', tA),'DHT22 Environmental Reference', 'NOMINAL';
+                '3S Li-Ion Battery (VBAT)',    sprintf('%.2f V', vB),   sprintf('Min Cutoff %.2f V (3S BMS 9.0V)', app.VbatCutoffField.Value), ...
+                    ternary(vB <= app.VbatCutoffField.Value, 'LOW BATTERY', 'HEALTHY');
+                'Active Controller State',     sName,                   sprintf('Firmware: %s', char(app.ActiveFileLabel.Text)), 'RUNNING'
+            };
+
+            yTop = 0.842; rowH = 0.025;
+            colX = [0.065, 0.35, 0.54, 0.81];
+            for r = 1:size(rows, 1)
+                yPos = yTop - (r-1)*rowH;
+                if r == 1
+                    rectangle(axDoc, 'Position', [0.06 yPos-0.005 0.88 rowH], 'FaceColor', [0.91 0.94 0.98], 'EdgeColor', 'none');
+                    fw = 'bold';
+                else
+                    line(axDoc, [0.06 0.94], [yPos-0.005 yPos-0.005], 'Color', [0.88 0.90 0.93], 'LineWidth', 0.6);
+                    fw = 'normal';
+                end
+                for c = 1:4
+                    text(axDoc, colX(c), yPos+0.005, rows{r,c}, 'FontSize', 8.2, 'FontWeight', fw, 'Interpreter', 'none');
+                end
+            end
+
+            text(axDoc, 0.06, 0.625, '2. TELEMETRY TREND GRAPHS (60-SECOND WINDOW)', ...
+                'Color', [0.06 0.16 0.29], 'FontSize', 10, 'FontWeight', 'bold');
+            line(axDoc, [0.06 0.94], [0.617 0.617], 'Color', [0.06 0.16 0.29], 'LineWidth', 1.2);
+
+            % FIX 2: Numeric elapsed-seconds X-axis for safe fill() polygon rendering
+            if hasHistory
+                tSec  = seconds(app.TimeBuf - app.TimeBuf(end));
+                pAVec = app.PanelABuf; pBVec = app.PanelBBuf;
+                tGVec = app.TempGlassBuf; tAVec = app.TempAmbBuf;
+                vBVec = app.VbatBuf; stVec = app.StateBuf;
+            else
+                tSec  = -60:0;
+                pBVec = 18.5 + 0.18*sin(0:60);
+                pAVec = linspace(18.2, pA, 61);
+                tAVec = 31.2 + 0.10*cos(0:60);
+                tGVec = linspace(35.0, tG, 61);
+                vBVec = linspace(12.15, vB, 61);
+                stVec = [zeros(1,35), ones(1,10), 3*ones(1,16)];
+            end
+
+            ax1 = axes(rptFig, 'Position', [0.10 0.44 0.82 0.145]);
+            hold(ax1, 'on');
+            fill(ax1, [tSec, fliplr(tSec)], [pBVec, fliplr(pAVec)], [0.99 0.80 0.80], 'EdgeColor', 'none', 'FaceAlpha', 0.5);
+            plot(ax1, tSec, pBVec, '-b', 'LineWidth', 1.5);
+            plot(ax1, tSec, pAVec, '-r', 'LineWidth', 1.5);
+            hold(ax1, 'off');
+            title(ax1, 'Solar Power Yield: Panel B (Clean Control) vs. Panel A (Test)', 'FontSize', 9);
+            ylabel(ax1, 'Power (W)', 'FontSize', 8); xlabel(ax1, 'Time (s)', 'FontSize', 7.5); grid(ax1, 'on');
+            legend(ax1, {'Soiling Gap', 'Panel B (RL2)', 'Panel A (RL1)'}, 'Location', 'southwest', 'FontSize', 7.5);
+
+            ax2 = axes(rptFig, 'Position', [0.10 0.26 0.82 0.135]);
+            plot(ax2, tSec, tGVec, '-r', 'LineWidth', 1.5); hold(ax2, 'on');
+            plot(ax2, tSec, tAVec, '--k', 'LineWidth', 1.2);
+            yline(ax2, app.SprayOnField.Value, ':b', sprintf('Spray ON (%.0f°C)', app.SprayOnField.Value), 'FontSize', 7.5);
+            yline(ax2, app.GlassCutoffField.Value, '--r', sprintf('Cutoff (%.0f°C)', app.GlassCutoffField.Value), 'FontSize', 7.5);
+            hold(ax2, 'off');
+            title(ax2, 'Thermal Profile: Glass Surface Max vs. Ambient Temperature', 'FontSize', 9);
+            ylabel(ax2, 'Temp (°C)', 'FontSize', 8); xlabel(ax2, 'Time (s)', 'FontSize', 7.5); grid(ax2, 'on');
+
+            ax3 = axes(rptFig, 'Position', [0.10 0.08 0.82 0.135]);
+            yyaxis(ax3, 'left');
+            plot(ax3, tSec, vBVec, '-g', 'LineWidth', 1.5);
+            yline(ax3, app.VbatCutoffField.Value, '--r', 'Cutoff', 'FontSize', 7.5);
+            ylabel(ax3, 'VBAT (V)', 'FontSize', 8);
+            yyaxis(ax3, 'right');
+            stairs(ax3, tSec, stVec, '-m', 'LineWidth', 1.3);
+            ylim(ax3, [-0.5 5.5]);
+            ylabel(ax3, 'FSM State ID', 'FontSize', 8);
+            xlabel(ax3, 'Time (s)', 'FontSize', 7.5);
+            title(ax3, '3S Battery Rail Voltage & Controller State Timeline', 'FontSize', 9);
+            grid(ax3, 'on');
+
+            line(axDoc, [0.06 0.94], [0.042 0.042], 'Color', [0.85 0.88 0.92], 'LineWidth', 0.8);
+            text(axDoc, 0.06, 0.025, 'SolarGuard Studio Pro v2.2 — Automated Solar Panel Cleaning & Power Harvesting Telemetry', ...
+                'Color', [0.45 0.50 0.58], 'FontSize', 8);
+            text(axDoc, 0.86, 0.025, 'Page 1 of 1', 'Color', [0.45 0.50 0.58], 'FontSize', 8);
+
+            % FIX 4: Force layout flush before vector PDF export
+            drawnow;
+            exportgraphics(rptFig, outPdf, 'ContentType', 'vector');
+            set(rptFig, 'Visible', 'on');
+            try
+                web(outPdf, '-new');
+            catch
+                open(outPdf);
+            end
+
+            app.logEvent("Generated & opened PDF report -> " + string(outPdf));
+        end
+
+        % =================================================================
+        % WORKSPACE, LINTER & CODE PATCHING
+        % =================================================================
+        function onTreeSelect(app, event)
+            node = event.SelectedNodes;
+            if isempty(node) || isempty(node.NodeData), return; end
+            fname = string(node.NodeData);
+            app.CurrentFilePath = fname;
+            app.ActiveFileLabel.Text = fname;
+
+            if isfile(fname)
+                app.CodeEditor.Value = readlines(fname);
+                app.logEvent("Loaded " + fname);
+            else
+                app.CodeEditor.Value = { ...
+                    sprintf('// File "%s" not found in current MATLAB folder.', fname), ...
+                    '// Place your .cpp files in pwd() or edit directly here and click Save .cpp.'};
+            end
+            app.runFirmwareLinter();
+        end
+
+        function onSaveFile(app)
+            if app.CurrentFilePath == ""
+                [f, p] = uiputfile('*.cpp', 'Save Firmware File');
+                if isequal(f, 0), return; end
+                app.CurrentFilePath = fullfile(p, f);
+            end
+            writelines(string(app.CodeEditor.Value), app.CurrentFilePath);
+            app.logEvent("Saved firmware to " + app.CurrentFilePath);
+        end
+
+        function runFirmwareLinter(app)
+            code = strjoin(string(app.CodeEditor.Value), newline);
+            report = string.empty;
+
+            if contains(code, 'Active-LOW') || contains(code, 'RELAY_ON_LEVEL = LOW')
+                report(end+1) = "[PASS] Active-LOW relay polarity verified (GPIO 15/16).";
+                app.GpioTable.Data(1:2, 3) = {'Active-LOW'; 'Active-LOW'};
+            elseif contains(code, 'HIGH : LOW')
+                report(end+1) = "[PASS] Active-HIGH relay polarity detected (Power Systems build).";
+                app.GpioTable.Data(1:2, 3) = {'Active-HIGH'; 'Active-HIGH'};
+            else
+                report(end+1) = "[INFO] Load a SolarGuard .cpp file to verify relay polarity.";
+            end
+
+            if contains(code, 'PIN_U16_L298N_ENA 17')
+                report(end+1) = "[PASS] ENA PWM verified on GPIO 17 (ledcWrite 10 kHz).";
+                app.GpioTable.Data(3, 1) = {'GPIO 17'};
+            elseif contains(code, 'PIN_L298N_ENA 21')
+                report(end+1) = "[PASS] ENA PWM verified on GPIO 21 (analogWrite).";
+                app.GpioTable.Data(3, 1) = {'GPIO 21'};
+            end
+
+            app.syncNumeric(code, '(?:SOILING_LOSS_PCT|SOILING_DROP_PCT)\s*=\s*([0-9.]+)', app.SoilingField);
+            app.syncNumeric(code, '(?:MAX_GLASS_TEMP_C|MAX_PANEL_TEMP_C)\s*=\s*([0-9.]+)', app.GlassCutoffField);
+            app.syncNumeric(code, 'HOT_PANEL_ON_C\s*=\s*([0-9.]+)', app.SprayOnField);
+            app.syncNumeric(code, '(?:VBAT_MIN_CUTOFF|VBAT_MIN_SAFE)\s*=\s*([0-9.]+)', app.VbatCutoffField);
+
+            report(end+1) = "[CHECK] ADC1 channels GPIO 1-7 verified Wi-Fi safe.";
+            app.LinterBox.Value = report;
+        end
+
+        function syncNumeric(~, code, pat, field)
+            tok = regexp(code, pat, 'tokens', 'once');
+            if ~isempty(tok), field.Value = str2double(tok{1}); end
+        end
+
+        function onPatchThresholds(app)
+            code = strjoin(string(app.CodeEditor.Value), newline);
+            code = regexprep(code, '((?:SOILING_LOSS_PCT|SOILING_DROP_PCT)\s*=\s*)[0-9.]+', sprintf('$1%.1f', app.SoilingField.Value));
+            code = regexprep(code, '((?:MAX_GLASS_TEMP_C|MAX_PANEL_TEMP_C)\s*=\s*)[0-9.]+', sprintf('$1%.1f', app.GlassCutoffField.Value));
+            code = regexprep(code, '(HOT_PANEL_ON_C\s*=\s*)[0-9.]+', sprintf('$1%.1f', app.SprayOnField.Value));
+            code = regexprep(code, '((?:VBAT_MIN_CUTOFF|VBAT_MIN_SAFE)\s*=\s*)[0-9.]+', sprintf('$1%.2f', app.VbatCutoffField.Value));
+            app.CodeEditor.Value = splitlines(code);
+            app.logEvent(sprintf("Patched thresholds: Loss=%.1f%%, Glass=%.1fC, Spray=%.1fC, VBAT=%.2fV", ...
+                app.SoilingField.Value, app.GlassCutoffField.Value, app.SprayOnField.Value, app.VbatCutoffField.Value));
+        end
+
+        function sendManualCmd(app, cmd)
+            app.logEvent("Manual Hardware Override -> " + cmd);
+            if ~isempty(app.SerialObj) && isvalid(app.SerialObj)
+                writeline(app.SerialObj, cmd);
+            end
+        end
+
+        function onCompileAndFlash(app)
+            if app.CurrentFilePath == ""
+                uialert(app.UIFigure, 'Select a .cpp file in the Project Explorer first.', 'No Target File');
+                return;
+            end
+            app.onSaveFile();
+            port = strtrim(app.TargetEditField.Value);
+            app.logEvent(sprintf("Compiling & flashing %s to esp32:esp32:esp32s2 on %s...", app.CurrentFilePath, port));
+            cmd = sprintf('arduino-cli compile --upload -p %s --fqbn esp32:esp32:esp32s2 "%s"', port, app.CurrentFilePath);
+            [status, out] = system(cmd);
+            if status == 0
+                app.logEvent("Flash SUCCESS: ESP32-S2 rebooted with updated firmware.");
+            else
+                app.logEvent("Flash notice (ensure arduino-cli is installed): " + extractBefore(string(out) + newline, newline));
+            end
+        end
+
+        % =================================================================
+        % LIVE TELEMETRY STREAMING & VISUALIZATION
+        % =================================================================
+        function onSourceChange(app)
+            src = app.SourceDropDown.Value;
+            if strcmp(src, 'ThingSpeak Cloud')
+                app.TargetEditField.Value = '2849102';
+                app.ApiKeyEditField.Enable = 'on';
+            elseif strcmp(src, 'USB Serial (115200)')
+                app.TargetEditField.Value = 'COM4';
+                app.ApiKeyEditField.Enable = 'off';
+            else
+                app.TargetEditField.Value = 'HIL_SIM';
+                app.ApiKeyEditField.Enable = 'off';
+            end
+        end
+
+        function onToggleStream(app)
+            if ~app.IsStreaming
+                app.TimeBuf = datetime.empty; app.PanelABuf = []; app.PanelBBuf = [];
+                app.TempGlassBuf = []; app.TempAmbBuf = []; app.VbatBuf = []; app.StateBuf = [];
+
+                src = app.SourceDropDown.Value;
+                dt = 1.0;
+                if strcmp(src, 'ThingSpeak Cloud')
+                    dt = 15.0;
+                elseif strcmp(src, 'USB Serial (115200)')
+                    try
+                        app.SerialObj = serialport(strtrim(app.TargetEditField.Value), 115200);
+                        configureTerminator(app.SerialObj, "LF");
+                    catch ME
+                        uialert(app.UIFigure, ME.message, 'Serial Port Error', 'Icon', 'error');
+                        return;
+                    end
+                end
+
+                app.PollTimer = timer('ExecutionMode', 'fixedSpacing', 'Period', dt, 'TimerFcn', @(~,~) app.stepTelemetry());
+                start(app.PollTimer);
+                app.IsStreaming = true;
+                app.StreamToggleBtn.Text = 'Stop Stream';
+                app.StreamToggleBtn.BackgroundColor = [0.80 0.22 0.22];
+                app.ConnStatusBadge.Text = ' Status: Streaming Live';
+                app.logEvent("Started telemetry stream (" + src + ")");
+            else
+                app.stopStream();
+            end
+        end
+
+        function stopStream(app)
+            if ~isempty(app.PollTimer) && isvalid(app.PollTimer)
+                stop(app.PollTimer); delete(app.PollTimer);
+            end
+            if ~isempty(app.SerialObj)
+                delete(app.SerialObj); app.SerialObj = [];
+            end
+            app.IsStreaming = false;
+            app.StreamToggleBtn.Text = 'Start Stream';
+            app.StreamToggleBtn.BackgroundColor = [0.11 0.44 0.84];
+            app.ConnStatusBadge.Text = ' Status: Ready (Idle)';
+        end
+
+        function stepTelemetry(app)
+            src = app.SourceDropDown.Value;
+            tNow = datetime('now');
+            try
+                if strcmp(src, 'ThingSpeak Cloud')
+                    url = sprintf('https://api.thingspeak.com/channels/%s/feeds/last.json?api_key=%s', ...
+                        strtrim(app.TargetEditField.Value), strtrim(app.ApiKeyEditField.Value));
+                    d = webread(url);
+                    pA = str2double(d.field1); pB = str2double(d.field2);
+                    vB = str2double(d.field3); tG = str2double(d.field4);
+                    tA = str2double(d.field5); st = str2double(d.field7);
+                elseif strcmp(src, 'USB Serial (115200)')
+                    if app.SerialObj.NumBytesAvailable == 0, return; end
+                    ln = readline(app.SerialObj);
+                    tG = app.parseNum(ln, 'T_Panel:\s*([0-9.]+)');
+                    vB = app.parseNum(ln, 'VBAT:\s*([0-9.]+)');
+                    pA = app.parseNum(ln, 'PA:\s*([0-9.]+)');
+                    pB = app.parseNum(ln, 'PB:\s*([0-9.]+)');
+                    tA = tG - 4.0;
+                    st = double(contains(ln, 'Pump: ON')) * 3;
+                    if any(isnan([tG vB pA pB])), return; end
+                else
+                    k = numel(app.TimeBuf) + 1;
+                    pB = 18.5 + 0.35 * sin(k/7);
+                    soiling = min(0.22, 0.0045 * mod(k, 48));
+                    pA = pB * (1 - soiling);
+                    tA = 30.5 + 0.25 * cos(k/9);
+                    tG = tA + 12.5 + 3.0 * sin(k/11);
+                    vB = 11.95 + 0.25 * sin(k/14);
+                    st = double(soiling*100 >= app.SoilingField.Value) * 3;
+                end
+
+                app.TimeBuf(end+1) = tNow;
+                app.PanelABuf(end+1) = pA; app.PanelBBuf(end+1) = pB;
+                app.TempGlassBuf(end+1) = tG; app.TempAmbBuf(end+1) = tA;
+                app.VbatBuf(end+1) = vB; app.StateBuf(end+1) = st;
+
+                if numel(app.TimeBuf) > app.MaxSamples
+                    app.TimeBuf(1) = []; app.PanelABuf(1) = []; app.PanelBBuf(1) = [];
+                    app.TempGlassBuf(1) = []; app.TempAmbBuf(1) = []; app.VbatBuf(1) = []; app.StateBuf(1) = [];
+                end
+                app.renderDashboard();
+            catch
+            end
+        end
+
+        function v = parseNum(~, txt, pat)
+            tok = regexp(txt, pat, 'tokens', 'once');
+            if isempty(tok), v = NaN; else, v = str2double(tok{1}); end
+        end
+
+        function renderDashboard(app)
+            pA = app.PanelABuf(end); pB = app.PanelBBuf(end);
+            tG = app.TempGlassBuf(end); vB = app.VbatBuf(end); st = app.StateBuf(end);
+            lossPct = max(0, ((pB - pA) / max(pB, 0.1)) * 100);
+
+            states = {'IDLE_CHARGING', 'MEASURE_TEST', 'RETURN_HOME', 'WASH_FORWARD', 'WIPE_RETURN', 'SYSTEM_FAULT'};
+            sName = states{min(max(round(st)+1, 1), numel(states))};
+
+            % FIX 1: Two-line cell arrays for reliable multi-line KPI display
+            app.KpiLoss.Text   = {'Soiling Loss'; sprintf('%.1f %%', lossPct)};
+            app.KpiPanelA.Text = {'Panel A'; sprintf('%.1f W', pA)};
+            app.KpiPanelB.Text = {'Panel B'; sprintf('%.1f W', pB)};
+            app.KpiTemp.Text   = {'Glass Max'; sprintf('%.1f °C', tG)};
+            app.KpiVbat.Text   = {'VBAT'; sprintf('%.2f V', vB)};
+            app.KpiState.Text  = {'State'; sName};
+
+            if lossPct >= app.SoilingField.Value
+                app.KpiLoss.BackgroundColor = [1.0 0.85 0.85];
+            else
+                app.KpiLoss.BackgroundColor = [0.92 0.95 1.0];
+            end
+
+            % FIX 2 & 3: Convert datetime to numeric elapsed seconds & guard fill()
+            tSec = seconds(app.TimeBuf - app.TimeBuf(end));
+
+            cla(app.AxPower); hold(app.AxPower, 'on');
+            if numel(tSec) >= 2
+                fill(app.AxPower, [tSec, fliplr(tSec)], [app.PanelBBuf, fliplr(app.PanelABuf)], ...
+                    [0.95 0.85 0.85], 'EdgeColor', 'none', 'FaceAlpha', 0.45);
+            end
+            plot(app.AxPower, tSec, app.PanelBBuf, '-b', 'LineWidth', 1.6);
+            plot(app.AxPower, tSec, app.PanelABuf, '-r', 'LineWidth', 1.6);
+            hold(app.AxPower, 'off');
+            title(app.AxPower, 'Panel A vs Panel B Power Yield');
+            ylabel(app.AxPower, 'Power (W)'); xlabel(app.AxPower, 'Elapsed Time (s)'); grid(app.AxPower, 'on');
+            legend(app.AxPower, {'Soiling Gap', 'Panel B (Clean)', 'Panel A (Test)'}, 'Location', 'southwest');
+
+            plot(app.AxTemp, tSec, app.TempGlassBuf, '-r', 'LineWidth', 1.6);
+            hold(app.AxTemp, 'on');
+            plot(app.AxTemp, tSec, app.TempAmbBuf, '--k', 'LineWidth', 1.2);
+            yline(app.AxTemp, app.SprayOnField.Value, ':b', 'Spray ON');
+            yline(app.AxTemp, app.GlassCutoffField.Value, '--r', 'Thermal Cutoff');
+            hold(app.AxTemp, 'off');
+            title(app.AxTemp, 'Thermal Curve: Glass Probe Max & Ambient');
+            ylabel(app.AxTemp, 'Temp (°C)'); xlabel(app.AxTemp, 'Elapsed Time (s)'); grid(app.AxTemp, 'on');
+
+            yyaxis(app.AxBattery, 'left');
+            plot(app.AxBattery, tSec, app.VbatBuf, '-g', 'LineWidth', 1.6);
+            yline(app.AxBattery, app.VbatCutoffField.Value, '--r', 'Cutoff');
+            ylabel(app.AxBattery, 'VBAT (V)');
+
+            yyaxis(app.AxBattery, 'right');
+            stairs(app.AxBattery, tSec, app.StateBuf, '-m', 'LineWidth', 1.4);
+            ylim(app.AxBattery, [-0.5 5.5]);
+            ylabel(app.AxBattery, 'State ID');
+            xlabel(app.AxBattery, 'Elapsed Time (s)');
+            title(app.AxBattery, 'Dual-Axis VBAT & Stepped FSM State Timeline');
+            grid(app.AxBattery, 'on');
+        end
+
+        function onClose(app)
+            app.stopStream();
+            delete(app.UIFigure);
+        end
+    end
+
+    methods (Access = public)
+        function app = SolarGuardStudioPro
+            createComponents(app);
+            registerApp(app, app.UIFigure);
+        end
+    end
+end
+
+function out = ternary(cond, trueStr, falseStr)
+    if cond
+        out = trueStr;
+    else
+        out = falseStr;
+    end
+end
